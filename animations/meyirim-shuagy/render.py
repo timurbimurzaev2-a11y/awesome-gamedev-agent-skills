@@ -6,6 +6,7 @@ ffmpeg арқылы MP4 болып жиналады. Дауыс та, диало
 
 Usage:  python3 render.py [output.mp4]
 """
+import json
 import math
 import os
 import random
@@ -20,7 +21,19 @@ from PIL import Image, ImageDraw, ImageFont
 W, H = 1280, 720
 SS = 2                      # supersampling factor
 FPS = 24
-DUR = 82.0
+DUR = 82.0                  # story (animation) time
+# Some scenes are played slower so the spoken Kazakh lines fit: (story_t, video_t)
+WARP = [(0, 0), (28, 28), (34, 37), (40, 43), (44, 48), (56, 60), (66, 72.5), (82, 88.5)]
+VDUR = WARP[-1][1]          # video length
+VOICE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "voice")
+
+
+def a2v(ta):
+    return float(np.interp(ta, [a for a, _ in WARP], [v for _, v in WARP]))
+
+
+def v2a(tv):
+    return float(np.interp(tv, [v for _, v in WARP], [a for a, _ in WARP]))
 GROUND = 640
 OL = (70, 45, 45)           # outline colour
 FONT_B = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
@@ -524,10 +537,56 @@ def make_rainbow():
 
 
 BG = None
+LIPS = {}
+
+
+def load_voice_lines():
+    path = os.path.join(VOICE_DIR, "lines.json")
+    if os.path.exists(path) and not os.environ.get("NO_VOICE"):
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    return []
+
+
+def read_wav_mono(path):
+    with wave.open(path) as w:
+        sr, ch = w.getframerate(), w.getnchannels()
+        a = np.frombuffer(w.readframes(w.getnframes()), np.int16).astype(np.float32) / 32768
+    return (a.reshape(-1, ch).mean(1) if ch > 1 else a), sr
+
+
+def load_lips():
+    """Per-video-frame mouth openness for each speaker, from the voice loudness."""
+    nf = int(VDUR * FPS) + 1
+    lips = {k: np.zeros(nf, np.float32) for k in ("girl", "boy", "cat")}
+    for ln in load_voice_lines():
+        a, sr = read_wav_mono(os.path.join(VOICE_DIR, ln["file"]))
+        hop = sr // FPS
+        rms = np.array([np.sqrt(np.mean(a[k:k + hop] ** 2)) for k in range(0, len(a) - hop + 1, hop)])
+        if not len(rms):
+            continue
+        rms = rms / max(1e-6, np.percentile(rms, 92))
+        val = np.clip(rms, 0, 1) ** 0.7 * 0.8
+        f0 = int(round(ln["t"] * FPS))
+        seg = lips[ln["who"]][f0:f0 + len(val)]
+        seg[:] = np.maximum(seg, val[:len(seg)])
+    for k in lips:  # light smoothing so the mouth does not jitter
+        lips[k] = np.convolve(lips[k], [0.25, 0.5, 0.25], mode="same")
+    return lips
+
+
+def talk(e, who, i):
+    v = float(LIPS[who][i]) if who in LIPS and i < len(LIPS[who]) else 0.0
+    if v < 0.03:
+        return e
+    e = dict(e)
+    e["mouth"] = max(e["mouth"] * 0.35, v)
+    return e
 
 
 def init_worker():
-    global BG
+    global BG, LIPS
+    LIPS = load_lips()
     BG = dict(bright=make_background(0.0), dim=make_background(1.0), rainbow=make_background(0.0, rainbow=True),
               font_t=ImageFont.truetype(FONT_B, 70), font_s=ImageFont.truetype(FONT_R, 34),
               font_e=ImageFont.truetype(FONT_B, 52))
@@ -633,7 +692,7 @@ def grade(frame, t, dim, sx, sy, z):
 
 
 def render(i):
-    t = i / FPS
+    t = v2a(i / FPS)
     dim = track(t, DIM)
     img = Image.blend(BG["bright"], BG["dim"], dim) if dim > 0.001 else BG["bright"].copy()
     rb = track(t, RAINBOW)
@@ -684,6 +743,8 @@ def render(i):
                 draw_butterfly(p, bx, by, t + k, col, 1.0)
     shadow = mix((205, 182, 140), (150, 150, 140), dim * 0.75)
     hero["shadow"] = boy["shadow"] = shadow
+    hero["e"] = talk(hero["e"], "girl", i)
+    boy["e"] = talk(boy["e"], "boy", i)
     hero_hands, hero_head = draw_person(p, hero, t)
     boy_hands, boy_head = draw_person(p, boy, t)
     kit = dict(x=track(t, KIT_X), e=track(t, KIT_E), walk=track(t, KIT_WALK), seed=7, shadow=shadow)
@@ -692,6 +753,7 @@ def render(i):
         kit["tail"] = 2.0
     if t > 66:
         kit["bounce"] = max(0, math.sin((t - 66) * 4.5 + 0.7)) * 12
+    kit["e"] = talk(kit["e"], "cat", i)
     kit_head = draw_kitten(p, kit, t)
 
     # foreground bush near the right edge
@@ -803,7 +865,7 @@ def render(i):
 # ------------------------------------------------------------------ music
 def make_music(path):
     sr = 44100
-    n = int(sr * DUR)
+    n = int(sr * VDUR)
     out = np.zeros(n)
     nn = lambda m: 440.0 * 2 ** ((m - 69) / 12)
 
@@ -834,6 +896,7 @@ def make_music(path):
     ]
     rnd = random.Random(7)
     for s0, s1, chords, cl, happy in sections:
+        s0, s1 = a2v(s0), a2v(s1)
         t0, ci = s0, 0
         while t0 < s1 - 0.01:
             root, q = chords[ci % len(chords)]
@@ -868,7 +931,7 @@ def make_music(path):
             ci += 1
     # fade in/out
     tt = np.arange(n) / sr
-    out *= np.minimum(1, tt / 1.5) * np.minimum(1, (DUR - tt) / 3.0)
+    out *= np.minimum(1, tt / 1.5) * np.minimum(1, (VDUR - tt) / 3.0)
     # simple echo for warmth
     dly = int(0.23 * sr)
     out[dly:] += 0.28 * out[:-dly]
@@ -882,12 +945,47 @@ def make_music(path):
         wf.writeframes(data.tobytes())
 
 
+def mix_voices(music_wav, out_wav):
+    """Lay the Kazakh voice lines over the music; the music ducks under speech."""
+    lines = load_voice_lines()
+    with wave.open(music_wav) as w:
+        sr = w.getframerate()
+        mus = np.frombuffer(w.readframes(w.getnframes()), np.int16).astype(np.float32).reshape(-1, 2) / 32768
+    n = len(mus)
+    voice = np.zeros(n, np.float32)
+    for ln in lines:
+        a, vsr = read_wav_mono(os.path.join(VOICE_DIR, ln["file"]))
+        assert vsr == sr, "voice sample rate must match music"
+        a = a / max(1e-6, np.abs(a).max()) * (0.62 if ln["who"] == "cat" else 0.8)
+        i0 = int(ln["t"] * sr)
+        seg = voice[i0:i0 + len(a)]
+        seg += a[:len(seg)]
+    act = np.zeros(n, np.float32)
+    for ln in lines:
+        i0, i1 = int((ln["t"] - 0.15) * sr), int((ln["t"] + ln["dur"] + 0.25) * sr)
+        act[max(0, i0):min(n, i1)] = 1
+    k = int(0.25 * sr)
+    act = np.convolve(act, np.ones(k) / k, mode="same")
+    duck = 1 - 0.62 * act
+    mixed = mus * duck[:, None] * 0.85 + voice[:, None]
+    mixed /= max(1.0, np.abs(mixed).max() / 0.95)
+    with wave.open(out_wav, "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes((mixed * 32767).astype(np.int16).tobytes())
+
+
 def main():
     out = sys.argv[1] if len(sys.argv) > 1 else "meyirim-shuagy.mp4"
     here = os.path.dirname(os.path.abspath(out))
     wav = os.path.join(here, "_music.wav")
     make_music(wav)
-    nframes = int(DUR * FPS)
+    if load_voice_lines():
+        mixed = os.path.join(here, "_mix.wav")
+        mix_voices(wav, mixed)
+        os.replace(mixed, wav)
+    nframes = int(VDUR * FPS)
     cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}",
            "-r", str(FPS), "-i", "-", "-i", wav, "-c:v", "libx264", "-preset", "medium", "-crf", "20",
            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k", "-shortest", "-movflags", "+faststart", out]
@@ -896,7 +994,7 @@ def main():
         for k, buf in enumerate(pool.imap(render, range(nframes), chunksize=8)):
             ff.stdin.write(buf)
             if k % (FPS * 5) == 0:
-                print(f"  {k / FPS:5.1f}s / {DUR:.0f}s", flush=True)
+                print(f"  {k / FPS:5.1f}s / {VDUR:.0f}s", flush=True)
     ff.stdin.close()
     ff.wait()
     os.remove(wav)
